@@ -1,0 +1,10 @@
+pyproject.toml
+gobangen/__init__.py
+gobangen/board.py
+gobangen/renderer.py
+gobangen/styles.py
+gobangen.egg-info/PKG-INFO
+gobangen.egg-info/SOURCES.txt
+gobangen.egg-info/dependency_links.txt
+gobangen.egg-info/requires.txt
+gobangen.egg-info/top_level.txt

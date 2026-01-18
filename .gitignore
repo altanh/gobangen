@@ -1,0 +1,19 @@
+# Output
+output/*.png
+output/*.jpg
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Blender
+*.blend1
+*.blend2
+
+output
+assets
+.claude
+.DS_Store
