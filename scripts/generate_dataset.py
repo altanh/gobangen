@@ -39,6 +39,7 @@ from gobangen.dataset import (
     style_to_dict,
     save_label,
     save_metadata,
+    extract_grid_corners,
 )
 
 
@@ -98,6 +99,41 @@ def parse_args():
     )
 
     return parser.parse_args(args)
+
+
+def corners_visible(screen_coords: list, board_size: int, resolution: int) -> bool:
+    """Check if all 4 grid corners are within screen bounds.
+
+    Args:
+        screen_coords: Full grid of [x, y, visibility] coordinates
+        board_size: Size of the board (e.g., 19)
+        resolution: Image resolution
+
+    Returns:
+        True if all corners are visible and within bounds
+    """
+    max_idx = board_size - 1
+    margin = 5  # Allow small margin outside screen
+
+    # Get the 4 corner coordinates
+    corners = [
+        screen_coords[max_idx][0],  # top_left
+        screen_coords[max_idx][max_idx],  # top_right
+        screen_coords[0][0],  # bottom_left
+        screen_coords[0][max_idx],  # bottom_right
+    ]
+
+    for x, y, visible in corners:
+        # Check visibility flag (in front of camera and in frame)
+        if visible < 0.5:
+            return False
+        # Check bounds with margin
+        if x < -margin or x > resolution + margin:
+            return False
+        if y < -margin or y > resolution + margin:
+            return False
+
+    return True
 
 
 def find_hdri_files(directory: str | Path | None) -> list[str]:
@@ -178,15 +214,36 @@ def main():
     print()
 
     # Generate samples
-    for i, (board, style, metadata) in enumerate(
-        generator.generate_samples(args.num_samples, seed=args.seed)
-    ):
-        image_path = images_dir / f"{i:06d}.png"
-        label_path = labels_dir / f"{i:06d}.json"
+    sample_idx = 0
+    max_retries = 10
+    total_retries = 0
 
-        # Render and get screen coordinates
-        renderer = GoBoardRenderer(board, style)
-        screen_coords = renderer.render_with_labels(image_path)
+    for board, style, metadata in generator.generate_samples(
+        args.num_samples * 2, seed=args.seed  # Generate extra to account for retries
+    ):
+        if sample_idx >= args.num_samples:
+            break
+
+        image_path = images_dir / f"{sample_idx:06d}.png"
+        label_path = labels_dir / f"{sample_idx:06d}.json"
+
+        # Try rendering, re-generate if corners are off-screen
+        for retry in range(max_retries):
+            renderer = GoBoardRenderer(board, style)
+            screen_coords = renderer.render_with_labels(image_path)
+
+            if corners_visible(screen_coords, args.board_size, args.resolution):
+                break
+
+            # Corners off-screen, generate new style and try again
+            if retry < max_retries - 1:
+                style = generator.random_style()
+                total_retries += 1
+        else:
+            # Max retries reached, use last render anyway
+            print(
+                f"  Warning: Could not get all corners on screen after {max_retries} retries"
+            )
 
         # Save label
         save_label(label_path, board, style, screen_coords)
@@ -194,11 +251,18 @@ def main():
         # Progress
         stone_count = metadata["stone_count"]
         total_stones = stone_count["black"] + stone_count["white"]
+        retry_info = f" (retried {retry}x)" if retry > 0 else ""
         print(
-            f"[{i + 1}/{args.num_samples}] "
+            f"[{sample_idx + 1}/{args.num_samples}] "
             f"Generated {image_path.name} "
             f"({total_stones} stones: {stone_count['black']}B/{stone_count['white']}W)"
+            f"{retry_info}"
         )
+
+        sample_idx += 1
+
+    if total_retries > 0:
+        print(f"\nTotal retries due to off-screen corners: {total_retries}")
 
     # Save dataset metadata
     config = {

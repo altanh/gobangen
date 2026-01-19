@@ -24,7 +24,10 @@ class StyleRanges:
     # Camera ranges
     camera_elevation: tuple[float, float] = (35.0, 70.0)
     camera_azimuth: tuple[float, float] = (0.0, 360.0)
-    camera_focal_length: tuple[float, float] = (35.0, 50.0)  # Narrower range for consistent framing
+    camera_focal_length: tuple[float, float] = (
+        35.0,
+        50.0,
+    )  # Narrower range for consistent framing
 
     # Lighting ranges
     lighting_types: list[str] = field(
@@ -46,11 +49,19 @@ class StyleRanges:
         ]
     )
 
+    # Board geometry ranges
+    board_border: tuple[float, float] = (0.5, 2.0)  # Margin around grid
+    board_thickness: tuple[float, float] = (0.3, 3.0)  # Board thickness
+
+    # Wood grain texture ranges
+    wood_grain_probability: float = 0.8  # Probability of adding wood grain
+    wood_grain_scale: tuple[float, float] = (0.8, 1.4)  # Grain pattern scale
+    wood_grain_intensity: tuple[float, float] = (0.15, 0.7)  # Color variation intensity
+    wood_grain_distortion: tuple[float, float] = (1.0, 4.0)  # Waviness of grain
+
     # Stone style ranges
-    stone_jiggle: tuple[float, float] = (0.02, 0.08)
-    stone_shapes: list[str] = field(
-        default_factory=lambda: ["ellipsoid", "biconvex"]
-    )
+    stone_jiggle: tuple[float, float] = (0.02, 0.2)
+    stone_shapes: list[str] = field(default_factory=lambda: ["ellipsoid", "biconvex"])
 
     # Background colors (used when no HDRI)
     background_colors: list[str] = field(
@@ -65,7 +76,10 @@ class StyleRanges:
 
     # HDRI environment maps
     hdri_paths: list[str] = field(default_factory=list)  # Paths to .hdr/.exr files
-    hdri_strength: tuple[float, float] = (0.5, 1.2)  # Environment intensity range (lower for contrast)
+    hdri_strength: tuple[float, float] = (
+        0.5,
+        1.2,
+    )  # Environment intensity range (lower for contrast)
     hdri_rotation: tuple[float, float] = (0.0, 360.0)  # Random rotation range
     hdri_probability: float = 1.0  # Probability of using HDRI when available (0-1)
 
@@ -154,10 +168,7 @@ class DatasetGenerator:
         )
 
         # Determine if we should use HDRI
-        use_hdri = (
-            sr.hdri_paths
-            and random.random() < sr.hdri_probability
-        )
+        use_hdri = sr.hdri_paths and random.random() < sr.hdri_probability
 
         if use_hdri:
             # Use HDRI environment as primary light source
@@ -178,12 +189,23 @@ class DatasetGenerator:
             )
 
         # Randomize board
+        use_wood_grain = random.random() < sr.wood_grain_probability
         board_style = BoardStyle(
             color=Color.from_hex(random.choice(sr.board_colors)),
-            thickness=base.board.thickness,
-            border=base.board.border,
+            thickness=random.uniform(*sr.board_thickness),
+            border=random.uniform(*sr.board_border),
             cell_size=base.board.cell_size,
             aspect_ratio=base.board.aspect_ratio,
+            wood_grain=use_wood_grain,
+            wood_grain_scale=(
+                random.uniform(*sr.wood_grain_scale) if use_wood_grain else 0.5
+            ),
+            wood_grain_intensity=(
+                random.uniform(*sr.wood_grain_intensity) if use_wood_grain else 0.3
+            ),
+            wood_grain_distortion=(
+                random.uniform(*sr.wood_grain_distortion) if use_wood_grain else 2.0
+            ),
         )
 
         # Randomize stones
@@ -256,6 +278,12 @@ def style_to_dict(style: RenderStyle) -> dict:
         "lighting": lighting_dict,
         "board": {
             "color": _color_to_hex(style.board.color),
+            "thickness": style.board.thickness,
+            "border": style.board.border,
+            "wood_grain": style.board.wood_grain,
+            "wood_grain_scale": style.board.wood_grain_scale,
+            "wood_grain_intensity": style.board.wood_grain_intensity,
+            "wood_grain_distortion": style.board.wood_grain_distortion,
         },
         "stones": {
             "shape": style.stones.shape,
@@ -275,6 +303,32 @@ def _color_to_hex(color: Color) -> str:
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
+def extract_grid_corners(
+    screen_coords: list[list[list[float]]], board_size: int = 19
+) -> dict[str, list[float]]:
+    """Extract the 4 corner coordinates from the full grid coordinates.
+
+    Args:
+        screen_coords: Full 19x19 grid of [x, y, visibility] coordinates.
+                       Indexed as screen_coords[y][x] where y=0 is bottom row.
+        board_size: Size of the board (default 19).
+
+    Returns:
+        Dictionary with corner coordinates:
+        - top_left: (x=0, y=18) - top-left intersection
+        - top_right: (x=18, y=18) - top-right intersection
+        - bottom_left: (x=0, y=0) - bottom-left intersection
+        - bottom_right: (x=18, y=0) - bottom-right intersection
+    """
+    max_idx = board_size - 1
+    return {
+        "top_left": screen_coords[max_idx][0][:2],  # (x=0, y=18)
+        "top_right": screen_coords[max_idx][max_idx][:2],  # (x=18, y=18)
+        "bottom_left": screen_coords[0][0][:2],  # (x=0, y=0)
+        "bottom_right": screen_coords[0][max_idx][:2],  # (x=18, y=0)
+    }
+
+
 def save_label(
     path: Path,
     board: GoBoard,
@@ -291,6 +345,8 @@ def save_label(
 
     if screen_coords is not None:
         label["screen_coords"] = screen_coords
+        # Extract and save grid corners for corner detection model
+        label["grid_corners"] = extract_grid_corners(screen_coords, board.size)
 
     with open(path, "w") as f:
         json.dump(label, f, indent=2)

@@ -111,6 +111,89 @@ class GoBoardRenderer:
         self._materials[name] = mat
         return mat
 
+    def _create_wood_material(
+        self,
+        name: str,
+        base_color: Color,
+        roughness: float = 0.4,
+        grain_scale: float = 0.5,
+        grain_intensity: float = 0.3,
+        grain_distortion: float = 2.0,
+    ) -> bpy.types.Material:
+        """Create a procedural wood grain material.
+
+        Uses a wave texture with noise distortion to simulate wood grain patterns.
+        """
+        if name in self._materials:
+            return self._materials[name]
+
+        mat = bpy.data.materials.new(name=name)
+        mat.use_nodes = True
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+
+        # Clear default nodes
+        nodes.clear()
+
+        # Create nodes
+        node_output = nodes.new(type="ShaderNodeOutputMaterial")
+        node_bsdf = nodes.new(type="ShaderNodeBsdfPrincipled")
+        node_mix = nodes.new(type="ShaderNodeMixRGB")
+        node_wave = nodes.new(type="ShaderNodeTexWave")
+        node_noise = nodes.new(type="ShaderNodeTexNoise")
+        node_tex_coord = nodes.new(type="ShaderNodeTexCoord")
+        node_mapping = nodes.new(type="ShaderNodeMapping")
+
+        # Position nodes for clarity
+        node_tex_coord.location = (-800, 0)
+        node_mapping.location = (-600, 0)
+        node_noise.location = (-400, -150)
+        node_wave.location = (-200, 0)
+        node_mix.location = (0, 0)
+        node_bsdf.location = (200, 0)
+        node_output.location = (400, 0)
+
+        # Configure wave texture for wood grain
+        node_wave.wave_type = "BANDS"
+        node_wave.bands_direction = "Y"  # Grain runs along Y axis
+        node_wave.wave_profile = "SAW"
+        node_wave.inputs["Scale"].default_value = 5.0 / grain_scale  # Invert so larger scale = finer grain
+        node_wave.inputs["Distortion"].default_value = grain_distortion
+        node_wave.inputs["Detail"].default_value = 2.0
+        node_wave.inputs["Detail Scale"].default_value = 1.0
+
+        # Configure noise for additional variation
+        node_noise.inputs["Scale"].default_value = 10.0 / grain_scale
+        node_noise.inputs["Detail"].default_value = 4.0
+
+        # Create darker color for grain lines
+        dark_factor = 1.0 - grain_intensity
+        dark_color = Color(
+            base_color.r * dark_factor,
+            base_color.g * dark_factor,
+            base_color.b * dark_factor,
+        )
+
+        # Configure color mix
+        node_mix.blend_type = "MIX"
+        node_mix.inputs["Color1"].default_value = base_color.as_tuple()
+        node_mix.inputs["Color2"].default_value = dark_color.as_tuple()
+
+        # Configure BSDF
+        node_bsdf.inputs["Roughness"].default_value = roughness
+
+        # Connect nodes
+        links.new(node_tex_coord.outputs["Object"], node_mapping.inputs["Vector"])
+        links.new(node_mapping.outputs["Vector"], node_wave.inputs["Vector"])
+        links.new(node_mapping.outputs["Vector"], node_noise.inputs["Vector"])
+        links.new(node_noise.outputs["Fac"], node_wave.inputs["Phase Offset"])
+        links.new(node_wave.outputs["Fac"], node_mix.inputs["Fac"])
+        links.new(node_mix.outputs["Color"], node_bsdf.inputs["Base Color"])
+        links.new(node_bsdf.outputs["BSDF"], node_output.inputs["Surface"])
+
+        self._materials[name] = mat
+        return mat
+
     def _create_board(self) -> None:
         """Create the board geometry."""
         bs = self.style.board
@@ -123,10 +206,20 @@ class GoBoardRenderer:
         board_obj.scale = (board_x, board_y, bs.thickness)
         bpy.ops.object.transform_apply(scale=True)
 
-        # Apply material
-        board_mat = self._create_material(
-            "BoardMaterial", bs.color, roughness=bs.roughness
-        )
+        # Apply material (with or without wood grain)
+        if bs.wood_grain:
+            board_mat = self._create_wood_material(
+                "BoardMaterial",
+                bs.color,
+                roughness=bs.roughness,
+                grain_scale=bs.wood_grain_scale,
+                grain_intensity=bs.wood_grain_intensity,
+                grain_distortion=bs.wood_grain_distortion,
+            )
+        else:
+            board_mat = self._create_material(
+                "BoardMaterial", bs.color, roughness=bs.roughness
+            )
         board_obj.data.materials.append(board_mat)
 
         # Create grid lines
@@ -581,6 +674,9 @@ class GoBoardRenderer:
 
         self._point_at_origin(camera)
         bpy.context.scene.camera = camera
+
+        # Force update of camera matrix_world for accurate projection
+        bpy.context.view_layer.update()
 
     def project_intersections(self) -> list[list[list[float]]]:
         """

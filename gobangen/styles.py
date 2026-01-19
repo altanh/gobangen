@@ -31,15 +31,21 @@ class BoardStyle:
 
     # Board dimensions
     thickness: float = 0.3  # Board thickness in Blender units
-    border: float = 0.8  # Extra space around the grid
+    border: float = 0.8  # Extra space around the grid (margin)
     cell_size: float = 1.0  # Distance between grid lines (x direction)
     aspect_ratio: float = 15 / 14  # Traditional Go board is 15:14 (y:x)
 
     # Board surface
     color: Color = field(
         default_factory=lambda: Color.from_hex("#DCB35C")
-    )  # Wood color
+    )  # Wood base color
     roughness: float = 0.4
+
+    # Wood grain texture
+    wood_grain: bool = True  # Whether to add wood grain texture
+    wood_grain_scale: float = 0.5  # Scale of the grain pattern (smaller = finer grain)
+    wood_grain_intensity: float = 0.3  # Intensity of color variation (0-1)
+    wood_grain_distortion: float = 2.0  # How wavy the grain is
 
     # Grid lines
     line_color: Color = field(default_factory=lambda: Color.from_hex("#0A0A0A"))

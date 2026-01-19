@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""CLI script for training the board state extraction model.
+"""CLI script for training the corner detection model.
 
 Usage:
     python scripts/train_model.py --data-dir output/dataset --epochs 100
-
-    # With coordinate prediction
-    python scripts/train_model.py --data-dir output/dataset --predict-coords
 
     # Using a smaller backbone for faster training
     python scripts/train_model.py --data-dir output/dataset --backbone mobilenetv3_small_100
@@ -19,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from gobangen.ml.dataset import (
-    GoBoardDataset,
+    CornerDataset,
     get_train_transform,
     get_val_transform,
     split_dataset,
@@ -29,7 +26,7 @@ from gobangen.ml.train import train
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Train the Go board state extraction model",
+        description="Train the Go board corner detection model",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -60,9 +57,16 @@ def main():
         help="Don't use pretrained weights",
     )
     parser.add_argument(
-        "--predict-coords",
-        action="store_true",
-        help="Also predict screen coordinates",
+        "--output-stride",
+        type=int,
+        default=4,
+        help="Output stride for heatmaps (image_size / heatmap_size)",
+    )
+    parser.add_argument(
+        "--heatmap-sigma",
+        type=float,
+        default=3.0,
+        help="Standard deviation of Gaussian blobs in heatmap pixels",
     )
 
     # Training arguments
@@ -107,7 +111,7 @@ def main():
     parser.add_argument(
         "--color-jitter",
         type=float,
-        default=0.2,
+        default=0.3,
         help="Color jittering intensity",
     )
     parser.add_argument(
@@ -167,12 +171,13 @@ def main():
 
     # Load dataset
     print(f"Loading dataset from {args.data_dir}...")
-    full_dataset = GoBoardDataset(
+    full_dataset = CornerDataset(
         args.data_dir,
         transform=train_transform,
-        return_coords=args.predict_coords,
+        output_stride=args.output_stride,
+        heatmap_sigma=args.heatmap_sigma,
     )
-    print(f"Found {len(full_dataset)} samples")
+    print(f"Found {len(full_dataset)} samples with grid_corners")
 
     # Split into train/val
     train_dataset, val_dataset = split_dataset(
@@ -184,10 +189,11 @@ def main():
 
     # Create validation dataset with val transform
     # Note: We need to wrap the subset to apply the correct transform
-    val_dataset.dataset = GoBoardDataset(
+    val_dataset.dataset = CornerDataset(
         args.data_dir,
         transform=val_transform,
-        return_coords=args.predict_coords,
+        output_stride=args.output_stride,
+        heatmap_sigma=args.heatmap_sigma,
     )
 
     # Create output directories
@@ -198,7 +204,8 @@ def main():
     print("\nStarting training...")
     print(f"  Backbone: {args.backbone}")
     print(f"  Pretrained: {not args.no_pretrained}")
-    print(f"  Predict coords: {args.predict_coords}")
+    print(f"  Output stride: {args.output_stride}")
+    print(f"  Heatmap sigma: {args.heatmap_sigma}")
     print(f"  Batch size: {args.batch_size}")
     print(f"  Learning rate: {args.lr}")
     print(f"  Max epochs: {args.epochs}")
@@ -210,7 +217,7 @@ def main():
         val_dataset=val_dataset,
         backbone=args.backbone,
         pretrained=not args.no_pretrained,
-        predict_coords=args.predict_coords,
+        output_stride=args.output_stride,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         lr=args.lr,

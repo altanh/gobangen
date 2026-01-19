@@ -1,4 +1,6 @@
-"""Training module for Go board state extraction."""
+"""Training module for corner detection model."""
+
+import math
 
 import torch
 import torch.nn.functional as F
@@ -9,16 +11,16 @@ try:
 except ImportError:
     pl = None
 
-from .model import BoardStateExtractor
+from .model import CornerDetector, extract_corners_from_heatmap
 
 
-class BoardStateModel(pl.LightningModule if pl else object):
-    """PyTorch Lightning module for training BoardStateExtractor.
+class CornerDetectionModel(pl.LightningModule if pl else object):
+    """PyTorch Lightning module for training CornerDetector.
 
     Args:
         backbone: Name of the timm backbone
         pretrained: Whether to use pretrained weights
-        predict_coords: Whether to also predict screen coordinates
+        output_stride: Heatmap output stride
         lr: Learning rate
         weight_decay: Weight decay for optimizer
         warmup_epochs: Number of warmup epochs
@@ -29,24 +31,26 @@ class BoardStateModel(pl.LightningModule if pl else object):
         self,
         backbone: str = "efficientnet_b0",
         pretrained: bool = True,
-        predict_coords: bool = False,
+        output_stride: int = 4,
         lr: float = 1e-4,
         weight_decay: float = 1e-5,
         warmup_epochs: int = 5,
         max_epochs: int = 100,
     ):
         if pl is None:
-            raise ImportError("pytorch_lightning is required. Install with: pip install pytorch-lightning")
+            raise ImportError(
+                "pytorch_lightning is required. Install with: pip install pytorch-lightning"
+            )
 
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = BoardStateExtractor(
+        self.model = CornerDetector(
             backbone=backbone,
             pretrained=pretrained,
-            predict_coords=predict_coords,
+            output_stride=output_stride,
         )
-        self.predict_coords = predict_coords
+        self.output_stride = output_stride
         self.lr = lr
         self.weight_decay = weight_decay
         self.warmup_epochs = warmup_epochs
@@ -56,44 +60,37 @@ class BoardStateModel(pl.LightningModule if pl else object):
         return self.model(x)
 
     def _shared_step(self, batch, stage: str):
-        if self.predict_coords:
-            images, targets, coords_target = batch
-            logits, coords_pred = self.model(images)
-            # Coordinate loss (MSE)
-            coord_loss = F.mse_loss(coords_pred, coords_target)
-        else:
-            images, targets = batch
-            logits = self.model(images)
-            coord_loss = 0.0
+        images, target_heatmaps, target_corners = batch
+        # images: [B, 3, H, W]
+        # target_heatmaps: [B, 1, H', W'] - single channel with all corners
+        # target_corners: [B, 4, 2] - ground truth corner coordinates (sorted by screen position)
 
-        # Classification loss
-        class_loss = F.cross_entropy(logits, targets)
+        # Forward pass
+        pred_heatmaps = self.model(images)  # [B, 1, H', W']
 
-        # Combined loss
-        loss = class_loss + 0.1 * coord_loss if self.predict_coords else class_loss
+        # MSE loss on heatmaps
+        loss = F.mse_loss(pred_heatmaps, target_heatmaps)
 
-        # Metrics
-        preds = logits.argmax(dim=1)
-        intersection_acc = (preds == targets).float().mean()
+        # Extract predicted corners from heatmap using peak detection
+        pred_corners = extract_corners_from_heatmap(
+            pred_heatmaps, output_stride=self.output_stride
+        )  # [B, 4, 2]
 
-        # Board accuracy: all intersections correct
-        board_acc = (preds == targets).all(dim=(1, 2)).float().mean()
+        # Compute corner error metrics
+        # Both pred and target are sorted by screen position (TL, TR, BL, BR)
+        corner_errors = torch.norm(pred_corners - target_corners, dim=2)  # [B, 4]
+        mean_corner_error = corner_errors.mean()
+        max_corner_error = corner_errors.max()
 
-        # Per-class accuracy
-        for class_idx, class_name in enumerate(["empty", "black", "white"]):
-            mask = targets == class_idx
-            if mask.sum() > 0:
-                class_acc = (preds[mask] == class_idx).float().mean()
-                self.log(f"{stage}_acc_{class_name}", class_acc, prog_bar=False)
+        # Corner accuracy at various thresholds
+        for threshold in [5, 10, 20]:
+            acc = (corner_errors < threshold).float().mean()
+            self.log(f"{stage}_corner_acc_{threshold}px", acc, prog_bar=(threshold == 10))
 
         # Log metrics
         self.log(f"{stage}_loss", loss, prog_bar=True)
-        self.log(f"{stage}_class_loss", class_loss, prog_bar=False)
-        self.log(f"{stage}_intersection_acc", intersection_acc, prog_bar=True)
-        self.log(f"{stage}_board_acc", board_acc, prog_bar=True)
-
-        if self.predict_coords:
-            self.log(f"{stage}_coord_loss", coord_loss, prog_bar=False)
+        self.log(f"{stage}_mean_corner_error", mean_corner_error, prog_bar=True)
+        self.log(f"{stage}_max_corner_error", max_corner_error, prog_bar=False)
 
         return loss
 
@@ -114,12 +111,15 @@ class BoardStateModel(pl.LightningModule if pl else object):
         )
 
         # Cosine annealing with warmup
+        warmup_epochs = self.warmup_epochs
+        max_epochs = self.max_epochs
+        post_warmup_epochs = max(1, max_epochs - warmup_epochs)
+
         def lr_lambda(epoch):
-            if epoch < self.warmup_epochs:
-                return (epoch + 1) / self.warmup_epochs
+            if epoch < warmup_epochs:
+                return (epoch + 1) / max(1, warmup_epochs)
             else:
-                import math
-                progress = (epoch - self.warmup_epochs) / (self.max_epochs - self.warmup_epochs)
+                progress = (epoch - warmup_epochs) / post_warmup_epochs
                 return 0.5 * (1 + math.cos(math.pi * progress))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
@@ -138,7 +138,7 @@ def train(
     val_dataset=None,
     backbone: str = "efficientnet_b0",
     pretrained: bool = True,
-    predict_coords: bool = False,
+    output_stride: int = 4,
     batch_size: int = 32,
     num_workers: int = 4,
     lr: float = 1e-4,
@@ -150,14 +150,14 @@ def train(
     checkpoint_dir: str = "checkpoints",
     log_dir: str = "logs",
 ):
-    """Train the board state extraction model.
+    """Train the corner detection model.
 
     Args:
         train_dataset: Training dataset
         val_dataset: Optional validation dataset
         backbone: Model backbone name
         pretrained: Use pretrained weights
-        predict_coords: Predict screen coordinates
+        output_stride: Heatmap output stride
         batch_size: Training batch size
         num_workers: DataLoader workers
         lr: Learning rate
@@ -173,9 +173,15 @@ def train(
         Trained model and trainer
     """
     if pl is None:
-        raise ImportError("pytorch_lightning is required. Install with: pip install pytorch-lightning")
+        raise ImportError(
+            "pytorch_lightning is required. Install with: pip install pytorch-lightning"
+        )
 
-    from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor
+    from pytorch_lightning.callbacks import (
+        ModelCheckpoint,
+        EarlyStopping,
+        LearningRateMonitor,
+    )
     from pytorch_lightning.loggers import TensorBoardLogger
 
     # Create data loaders
@@ -200,10 +206,10 @@ def train(
         )
 
     # Create model
-    model = BoardStateModel(
+    model = CornerDetectionModel(
         backbone=backbone,
         pretrained=pretrained,
-        predict_coords=predict_coords,
+        output_stride=output_stride,
         lr=lr,
         weight_decay=weight_decay,
         warmup_epochs=warmup_epochs,
@@ -211,13 +217,14 @@ def train(
     )
 
     # Callbacks
+    monitor_metric = "val_mean_corner_error" if val_dataset else "train_mean_corner_error"
     callbacks = [
         LearningRateMonitor(logging_interval="epoch"),
         ModelCheckpoint(
             dirpath=checkpoint_dir,
-            filename="board_state_{epoch:02d}_{val_intersection_acc:.4f}",
-            monitor="val_intersection_acc" if val_dataset else "train_intersection_acc",
-            mode="max",
+            filename="corner_detector_{epoch:02d}_{val_mean_corner_error:.2f}px",
+            monitor=monitor_metric,
+            mode="min",  # Lower error is better
             save_top_k=3,
             save_last=True,
         ),
@@ -226,15 +233,15 @@ def train(
     if val_dataset is not None:
         callbacks.append(
             EarlyStopping(
-                monitor="val_intersection_acc",
-                mode="max",
+                monitor="val_mean_corner_error",
+                mode="min",
                 patience=15,
                 verbose=True,
             )
         )
 
     # Logger
-    logger = TensorBoardLogger(log_dir, name="board_state_extraction")
+    logger = TensorBoardLogger(log_dir, name="corner_detection")
 
     # Trainer
     trainer = pl.Trainer(
